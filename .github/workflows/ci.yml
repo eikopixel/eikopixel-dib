@@ -16,6 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: actions/checkout@v6
+        with:
+          repository: eikopixel/eikopixel-dib-testsuite
+          path: eikopixel-dib-testsuite
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
