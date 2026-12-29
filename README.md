@@ -27,6 +27,14 @@ The capture parity suite replays the captured Ruby ground-truth corpus under
 decodes to the Ruby decoder's RGBA surface pixel for pixel, and the structural
 model round-trips.
 
+The integration test in `tests/testsuite.rs` replays the shared
+[eikopixel-dib-testsuite](https://github.com/eikopixel/eikopixel-dib-testsuite)
+corpus and its `expectations/manifest.json` when a checkout sits next to this
+repository (or is named by `$EIKOPIXEL_DIB_TESTSUITE`): every valid fixture
+parses to the manifest's header, palette, mask and pixel facts and round-trips
+byte-stably, and every invalid fixture is refused by `DibImage::parse`. CI
+checks the testsuite out alongside this repository.
+
 ```sh
 cargo test
 ```

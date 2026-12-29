@@ -3,12 +3,18 @@
 //! bottom-up BGRA encoder mirroring emfsvg's `DibEncoder` (the PNG→DIB
 //! direction of the transformer).
 use crate::{
-    BitmapCoreHeader, BitmapInfoHeader, DibHeader, DibImage, ExtendedHeader, PaletteEntry, BI_RGB,
-    INFO_HEADER_SIZE,
+    BitmapCoreHeader, BitmapInfoHeader, DibHeader, DibImage, ExtendedHeader, PaletteEntry,
+    BI_BITFIELDS, BI_PNG, BI_RGB, BI_RLE4, BI_RLE8, INFO_HEADER_SIZE,
 };
 
 impl DibImage {
     /// Structural decode: header zoo, palette, trailing pixel bits.
+    ///
+    /// The header fields are validated against the Windows GDI rules the
+    /// shared eikopixel-dib-testsuite manifest records: positive width,
+    /// non-zero height, one plane, a bit depth the header family allows, a
+    /// known compression, the RLE bit-depth pairing, and the palette, mask
+    /// block and pixel array inside the stream.
     pub fn parse(bytes: &[u8]) -> Result<Self, crate::Error> {
         let header = DibHeader::parse(bytes)?;
         let header_len = header.header_len();
@@ -20,9 +26,39 @@ impl DibImage {
             return Err(crate::Error::Format("header out of bounds"));
         }
         let info = header.info_fields();
+        let is_core = matches!(header, DibHeader::Core(_));
+        if info.width <= 0 || info.height == 0 {
+            return Err(crate::Error::Format("invalid dimensions"));
+        }
+        if info.planes != 1 {
+            return Err(crate::Error::Format("planes must be 1"));
+        }
+        let bit_count_allowed = if is_core {
+            matches!(info.bit_count, 1 | 4 | 8 | 24)
+        } else {
+            matches!(info.bit_count, 1 | 4 | 8 | 16 | 24 | 32)
+        };
+        if !bit_count_allowed {
+            return Err(crate::Error::Format("bit count invalid for the header"));
+        }
+        if info.compression > BI_PNG {
+            return Err(crate::Error::Format("unknown compression"));
+        }
+        match info.compression {
+            BI_RLE8 if info.bit_count != 8 => {
+                return Err(crate::Error::Format("BI_RLE8 requires 8 bits per pixel"));
+            }
+            BI_RLE4 if info.bit_count != 4 => {
+                return Err(crate::Error::Format("BI_RLE4 requires 4 bits per pixel"));
+            }
+            _ => {}
+        }
         let palette: Vec<PaletteEntry> = match &header {
             DibHeader::Core(core) => {
-                let entries = 1usize << core.bit_count.min(8);
+                let entries = match core.bit_count {
+                    1 | 4 | 8 => 1usize << core.bit_count,
+                    _ => 0,
+                };
                 match header_len.checked_add(entries * 3) {
                     Some(end) if end <= bytes.len() => {}
                     _ => return Err(crate::Error::Format("palette out of bounds")),
@@ -62,12 +98,38 @@ impl DibImage {
                     .collect()
             }
         };
-        let palette_wire = if matches!(header, DibHeader::Core(_)) {
-            3
-        } else {
-            4
-        };
+        let palette_wire = if is_core { 3 } else { 4 };
         let bits_start = header_len.saturating_add(palette.len() * palette_wire);
+        // A 40-octet BITMAPINFOHEADER with BI_BITFIELDS carries its channel
+        // masks in a 12-octet block between the header (and palette) and the
+        // pixel bits; the extended headers carry them inside the header.
+        let inline_masks = matches!(header, DibHeader::Info(_)) && info.compression == BI_BITFIELDS;
+        let mask_bytes = if inline_masks { 12 } else { 0 };
+        let pixels_start = bits_start
+            .checked_add(mask_bytes)
+            .filter(|end| *end <= bytes.len())
+            .ok_or(crate::Error::Format("masks out of bounds"))?;
+        match info.compression {
+            BI_RGB | BI_BITFIELDS => {
+                let width = u64::try_from(info.width).expect("width is validated positive");
+                let height = info.height.unsigned_abs();
+                let row_stride = (width * u64::from(info.bit_count)).div_ceil(32) * 4;
+                let needed = row_stride
+                    .checked_mul(u64::from(height))
+                    .and_then(|n| n.checked_add(pixels_start as u64));
+                match needed {
+                    Some(end) if end <= bytes.len() as u64 => {}
+                    _ => return Err(crate::Error::Format("pixel array out of bounds")),
+                }
+            }
+            BI_RLE8 | BI_RLE4 => {
+                let bpp = if info.compression == BI_RLE8 { 8 } else { 4 };
+                if !crate::rle::stream_terminates(&bytes[pixels_start..], bpp) {
+                    return Err(crate::Error::Format("RLE stream is truncated"));
+                }
+            }
+            _ => {}
+        }
         let pixel_bits = if bytes.len() > bits_start {
             bytes[bits_start..].to_vec()
         } else {
@@ -249,14 +311,33 @@ mod tests {
         0x13, 0x30, 0x03, 0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
     ];
 
+    /// The crash artifact is field-invalid (bit depth 37124, an unknown
+    /// compression), so the strict parse refuses it before any round trip.
+    #[test]
+    fn the_header_tail_crasher_is_refused() {
+        assert!(DibImage::parse(&HEADER_TAIL_CRASHER).is_err());
+    }
+
+    /// The same 64-byte-header stream with its header fields repaired to a
+    /// well-formed 3x1 24-bpp BI_RGB image: offsets 60..64 carry no modeled
+    /// field, so serialization must emit the declared header length and keep
+    /// the tail verbatim.
+    fn header_tail_fixture() -> [u8; 102] {
+        let mut dib = HEADER_TAIL_CRASHER;
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes()); // 24-bpp: no palette
+        dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib
+    }
+
     #[test]
     fn structural_round_trip_emits_the_declared_header_length() {
-        let image = DibImage::parse(&HEADER_TAIL_CRASHER).expect("parses");
+        let dib = header_tail_fixture();
+        let image = DibImage::parse(&dib).expect("parses");
         assert!(matches!(image.header, DibHeader::Extended(_)));
         let bytes = serialize_image(&image);
-        assert_eq!(bytes.len(), HEADER_TAIL_CRASHER.len());
+        assert_eq!(bytes.len(), dib.len());
         assert_eq!(&bytes[..4], &64u32.to_le_bytes());
-        assert_eq!(bytes, HEADER_TAIL_CRASHER);
+        assert_eq!(bytes, dib);
         assert_eq!(DibImage::parse(&bytes).expect("reparses"), image);
     }
 
@@ -264,7 +345,7 @@ mod tests {
     /// accident of a zero-filled tail.
     #[test]
     fn structural_round_trip_keeps_an_unmodeled_header_tail() {
-        let mut dib = HEADER_TAIL_CRASHER;
+        let mut dib = header_tail_fixture();
         dib[60..64].copy_from_slice(&[0xab, 0xcd, 0xef, 0x12]);
         let image = DibImage::parse(&dib).expect("parses");
         assert_eq!(serialize_image(&image), dib);
@@ -282,7 +363,9 @@ mod tests {
             dib[0..4].copy_from_slice(&declared.to_le_bytes());
             dib[4..8].copy_from_slice(&1i32.to_le_bytes()); // width 1
             dib[8..12].copy_from_slice(&1i32.to_le_bytes()); // height 1
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // planes 1
             dib[14..16].copy_from_slice(&24u16.to_le_bytes()); // 24-bpp: no palette
+            dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
             let image = DibImage::parse(&dib).expect("a full-length extended header parses");
             let bytes = serialize_image(&image);
             assert_eq!(bytes.len(), dib.len(), "biSize {declared}");
